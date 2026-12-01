@@ -48,7 +48,7 @@ jobs:
         run: python3 monitor.py --test
 
       - name: Run stock monitor (30s interval loop)
-        if: !(github.event_name == 'workflow_dispatch' && inputs.test_notify == true)
+        if: github.event_name != 'workflow_dispatch' || inputs.test_notify != true
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_MENTION: ${{ vars.DISCORD_MENTION }}
