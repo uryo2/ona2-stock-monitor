@@ -1,0 +1,63 @@
+name: moNa2 Stock Monitor
+
+on:
+  schedule:
+    # GitHub Actions の最小 cron 間隔（5分）ごとに起動し、
+    # ジョブ内で 30 秒おきに約 4.5 分間ポーリングします
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: '現在の在庫状況を Discord にテスト通知する'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: mona2-stock-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore previous stock state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: stock-state-${{ github.run_id }}
+          restore-keys: |
+            stock-state-
+
+      - name: Run stock monitor (Test notification)
+        if: github.event_name == 'workflow_dispatch' && inputs.test_notify == true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MENTION: ${{ vars.DISCORD_MENTION }}
+          TARGET_VARIATIONS: ${{ vars.TARGET_VARIATIONS }}
+        run: python3 monitor.py --test
+
+      - name: Run stock monitor (30s interval loop)
+        if: !(github.event_name == 'workflow_dispatch' && inputs.test_notify == true)
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_MENTION: ${{ vars.DISCORD_MENTION }}
+          TARGET_VARIATIONS: ${{ vars.TARGET_VARIATIONS }}
+        run: python3 monitor.py --interval 30 --duration 270
+
+      - name: Save stock state
+        if: always() && hashFiles('state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: stock-state-${{ github.run_id }}
