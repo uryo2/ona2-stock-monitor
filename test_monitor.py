@@ -158,6 +158,92 @@ class TestMonitor(unittest.TestCase):
                 # テスト通知では state.json を書き換えない
                 self.assertFalse(state_path.exists())
 
+    def test_multi_item_watch_with_curly_maple_filter(self) -> None:
+        def make_case_item(in_stock_ids: set[int] | None = None) -> dict:
+            in_stock_ids = in_stock_ids or set()
+            return {
+                "id": 7418837,
+                "name": "moNa2 木製ケース",
+                "url": "https://kinoya.booth.pm/items/7418837",
+                "is_end_of_sale": False,
+                "is_sold_out": len(in_stock_ids) == 0,
+                "images": [{"original": "https://example.com/case.jpg"}],
+                "variations": [
+                    {
+                        "id": 12420419,
+                        "name": "ウォールナット",
+                        "price": 28000,
+                        "is_empty_stock": 12420419 not in in_stock_ids,
+                        "is_waiting_on_arrival": False,
+                        "status": "restock_not_requested",
+                        "small_stock": None,
+                    },
+                    {
+                        "id": 13648203,
+                        "name": "カーリーメープル",
+                        "price": 28000,
+                        "is_empty_stock": 13648203 not in in_stock_ids,
+                        "is_waiting_on_arrival": False,
+                        "status": "restock_not_requested",
+                        "small_stock": None,
+                    },
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+
+            # ウォールナットだけ在庫あり -> 対象外なので通知されない
+            def fake_fetch_walnut_only(item_id: str) -> dict:
+                if item_id == "6376654":
+                    return make_sample_item()
+                return make_case_item(in_stock_ids={12420419})
+
+            with (
+                mock.patch.object(monitor, "fetch_item_json", side_effect=fake_fetch_walnut_only),
+                mock.patch.object(monitor, "send_discord_webhook") as mock_send,
+            ):
+                res = monitor.check_items(
+                    monitor.DEFAULT_WATCH_ITEMS, state_path, "https://discord.example/webhook"
+                )
+                self.assertEqual(res, {})
+                mock_send.assert_not_called()
+
+            # カーリーメープルが復活 -> 通知される
+            def fake_fetch_curly_maple(item_id: str) -> dict:
+                if item_id == "6376654":
+                    return make_sample_item()
+                return make_case_item(in_stock_ids={13648203})
+
+            with (
+                mock.patch.object(monitor, "fetch_item_json", side_effect=fake_fetch_curly_maple),
+                mock.patch.object(monitor, "send_discord_webhook") as mock_send,
+            ):
+                res = monitor.check_items(
+                    monitor.DEFAULT_WATCH_ITEMS, state_path, "https://discord.example/webhook"
+                )
+                self.assertIn("7418837", res)
+                self.assertEqual(res["7418837"][0]["name"], "カーリーメープル")
+                mock_send.assert_called_once()
+                payload = mock_send.call_args.args[1]
+                self.assertIn("moNa2 木製ケース", payload["embeds"][0]["title"])
+                self.assertIn("カーリーメープル", payload["embeds"][0]["description"])
+
+            # テスト通知では2商品分の Embed が送られる
+            with (
+                mock.patch.object(monitor, "fetch_item_json", side_effect=fake_fetch_curly_maple),
+                mock.patch.object(monitor, "send_discord_webhook") as mock_send,
+            ):
+                monitor.check_items(
+                    monitor.DEFAULT_WATCH_ITEMS,
+                    state_path,
+                    "https://discord.example/webhook",
+                    is_test=True,
+                )
+                mock_send.assert_called_once()
+                payload = mock_send.call_args.args[1]
+                self.assertEqual(len(payload["embeds"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

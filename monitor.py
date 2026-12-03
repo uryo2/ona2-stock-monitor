@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BOOTH 商品在庫監視 & Discord 通知スクリプト (moNa2 等)."""
+"""BOOTH 商品在庫監視 & Discord 通知スクリプト (複数商品対応)."""
 
 from __future__ import annotations
 
@@ -15,12 +15,18 @@ from pathlib import Path
 from typing import Any
 
 JST = timezone(timedelta(hours=9))
-DEFAULT_ITEM_ID = "6376654"
 DEFAULT_STATE_FILE = "state.json"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+# デフォルトの監視対象リスト
+# filters が空リスト [] の場合は全バリエーションを監視します
+DEFAULT_WATCH_ITEMS: list[dict[str, Any]] = [
+    {"item_id": "6376654", "filters": []},  # moNa2 (全バリエーション)
+    {"item_id": "7418837", "filters": ["カーリーメープル"]},  # moNa2 木製ケース (カーリーメープル)
+]
 
 
 def now_jst_str() -> str:
@@ -49,7 +55,7 @@ def parse_target_filters(raw: str | None) -> list[str]:
 
 
 def matches_filters(variation: dict[str, Any], filters: list[str]) -> bool:
-    """TARGET_VARIATIONS が空なら全て対象。指定時は ID 完全一致または名前部分一致."""
+    """filters が空なら全て対象。指定時は ID 完全一致または名前部分一致."""
     if not filters:
         return True
     var_id = str(variation.get("id", ""))
@@ -64,7 +70,6 @@ def is_variation_in_stock(item: dict[str, Any], variation: dict[str, Any]) -> bo
     """バリエーションが購入可能（在庫あり）かを判定する."""
     if item.get("is_end_of_sale"):
         return False
-    # is_empty_stock が False かつ入荷待ちでなければ在庫ありとみなす
     if variation.get("is_empty_stock", True):
         return False
     if variation.get("is_waiting_on_arrival", False):
@@ -96,12 +101,26 @@ def extract_stock_snapshot(
 
 def load_state(state_path: Path) -> dict[str, Any]:
     if not state_path.exists():
-        return {}
+        return {"items": {}}
     try:
-        return json.loads(state_path.read_text(encoding="utf-8"))
+        data = json.loads(state_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         print(f"[{now_jst_str()}] state読み込み失敗（初期化します）: {exc}", file=sys.stderr)
-        return {}
+        return {"items": {}}
+
+    # 旧形式（単一商品）の state.json との後方互換
+    if "items" not in data and "item_id" in data and "variations" in data:
+        return {
+            "updated_at": data.get("updated_at"),
+            "items": {
+                str(data["item_id"]): {
+                    "variations": data["variations"],
+                }
+            },
+        }
+    if "items" not in data or not isinstance(data["items"], dict):
+        data["items"] = {}
+    return data
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
@@ -119,16 +138,15 @@ def format_price(price: Any) -> str:
     return str(price)
 
 
-def build_discord_payload(
+def build_item_embed(
     item: dict[str, Any],
     restocked: list[dict[str, Any]],
-    mention: str = "",
     is_test: bool = False,
     all_snapshot: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Discord Webhook 用のペイロードを組み立てる."""
+    """1商品分の Discord Embed を組み立てる."""
     item_name = item.get("name") or "BOOTH商品"
-    item_url = item.get("url") or f"https://booth.pm/ja/items/{item.get('id', DEFAULT_ITEM_ID)}"
+    item_url = item.get("url") or f"https://booth.pm/ja/items/{item.get('id', '')}"
     images = item.get("images") or []
     thumbnail_url = images[0].get("original") if images else None
 
@@ -139,13 +157,12 @@ def build_discord_payload(
             lines.append(f"• **{info['name']}** ({format_price(info['price'])}) — {icon}")
         description = "\n".join(lines) if lines else "監視対象バリエーションが見つかりませんでした。"
         embed: dict[str, Any] = {
-            "title": f"🔔 [テスト通知] {item_name} 在庫監視ステータス",
+            "title": f"🔔 [テスト通知] {item_name}",
             "url": item_url,
             "description": description,
             "color": 0x3498DB,
             "footer": {"text": f"確認時刻: {now_jst_str()}"},
         }
-        content = f"{mention} 在庫監視システムのテスト通知です。".strip()
     else:
         lines = []
         for info in restocked:
@@ -164,11 +181,26 @@ def build_discord_payload(
             "color": 0x2ECC71,
             "footer": {"text": f"検知時刻: {now_jst_str()}"},
         }
-        content = f"{mention} **{item_name}** の在庫が復活しました！".strip()
 
     if thumbnail_url:
         embed["thumbnail"] = {"url": thumbnail_url}
+    return embed
 
+
+def build_discord_payload(
+    item: dict[str, Any],
+    restocked: list[dict[str, Any]],
+    mention: str = "",
+    is_test: bool = False,
+    all_snapshot: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """単一商品向けの Discord Webhook ペイロードを組み立てる."""
+    item_name = item.get("name") or "BOOTH商品"
+    embed = build_item_embed(item, restocked, is_test=is_test, all_snapshot=all_snapshot)
+    if is_test:
+        content = f"{mention} 在庫監視システムのテスト通知です。".strip()
+    else:
+        content = f"{mention} **{item_name}** の在庫が復活しました！".strip()
     return {
         "username": "BOOTH 在庫監視 Bot",
         "content": content,
@@ -192,6 +224,98 @@ def send_discord_webhook(webhook_url: str, payload: dict[str, Any], timeout: int
             raise RuntimeError(f"Discord Webhook returned unexpected status: {resp.status}")
 
 
+def check_items(
+    watch_items: list[dict[str, Any]],
+    state_path: Path,
+    webhook_url: str,
+    mention: str = "",
+    is_test: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """指定された全監視対象を1回チェックし、商品IDごとの在庫復活リストを返す."""
+    state = load_state(state_path)
+    items_state: dict[str, Any] = state.setdefault("items", {})
+    restocked_by_item: dict[str, list[dict[str, Any]]] = {}
+    test_embeds: list[dict[str, Any]] = []
+    state_dirty = False
+
+    for target in watch_items:
+        item_id = str(target["item_id"])
+        filters = list(target.get("filters") or [])
+        try:
+            item = fetch_item_json(item_id)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            print(
+                f"[{now_jst_str()}] item={item_id} 取得エラー（スキップします）: {exc}",
+                file=sys.stderr,
+            )
+            continue
+
+        snapshot = extract_stock_snapshot(item, filters)
+        in_stock_count = sum(1 for v in snapshot.values() if v["in_stock"])
+        print(
+            f"[{now_jst_str()}] チェック完了: {item.get('name')} (ID:{item_id}) "
+            f"(対象 {len(snapshot)}件 / 在庫あり {in_stock_count}件)"
+        )
+
+        if is_test:
+            test_embeds.append(
+                build_item_embed(item, restocked=[], is_test=True, all_snapshot=snapshot)
+            )
+            continue
+
+        prev_variations: dict[str, Any] = items_state.get(item_id, {}).get("variations", {})
+        restocked: list[dict[str, Any]] = []
+        for var_id, info in snapshot.items():
+            was_in_stock = bool(prev_variations.get(var_id, {}).get("in_stock", False))
+            if info["in_stock"] and not was_in_stock:
+                restocked.append(info)
+
+        if restocked:
+            restocked_by_item[item_id] = restocked
+            names = ", ".join(v["name"] for v in restocked)
+            print(f"[{now_jst_str()}] 在庫復活を検知 ({item.get('name')}): {names}")
+            if webhook_url:
+                payload = build_discord_payload(item, restocked, mention=mention)
+                send_discord_webhook(webhook_url, payload)
+                print(f"[{now_jst_str()}] Discord へ通知を送信しました。")
+            else:
+                print(
+                    f"[{now_jst_str()}] 警告: DISCORD_WEBHOOK_URL が未設定のため通知できませんでした。",
+                    file=sys.stderr,
+                )
+
+        items_state[item_id] = {
+            "name": item.get("name"),
+            "variations": {
+                var_id: {
+                    "name": info["name"],
+                    "in_stock": info["in_stock"],
+                }
+                for var_id, info in snapshot.items()
+            },
+        }
+        state_dirty = True
+
+    if is_test:
+        if not webhook_url:
+            print("DISCORD_WEBHOOK_URL が未設定のため送信をスキップします。", file=sys.stderr)
+        elif test_embeds:
+            payload = {
+                "username": "BOOTH 在庫監視 Bot",
+                "content": f"{mention} 在庫監視システムのテスト通知です。".strip(),
+                "embeds": test_embeds[:10],
+            }
+            send_discord_webhook(webhook_url, payload)
+            print(f"[{now_jst_str()}] Discord にテスト通知を送信しました（{len(test_embeds)}商品）。")
+        return {}
+
+    if state_dirty:
+        state["updated_at"] = now_jst_str()
+        save_state(state_path, state)
+
+    return restocked_by_item
+
+
 def check_once(
     item_id: str,
     filters: list[str],
@@ -200,78 +324,40 @@ def check_once(
     mention: str = "",
     is_test: bool = False,
 ) -> list[dict[str, Any]]:
-    """1回分の在庫チェックを実行し、在庫復活したバリエーション一覧を返す."""
-    item = fetch_item_json(item_id)
-    snapshot = extract_stock_snapshot(item, filters)
-    prev_state = load_state(state_path)
-    prev_variations: dict[str, Any] = prev_state.get("variations", {})
-
-    in_stock_count = sum(1 for v in snapshot.values() if v["in_stock"])
-    print(
-        f"[{now_jst_str()}] チェック完了: {item.get('name')} "
-        f"(対象 {len(snapshot)}件 / 在庫あり {in_stock_count}件)"
+    """単一商品チェック用の互換ラッパー."""
+    result = check_items(
+        watch_items=[{"item_id": item_id, "filters": filters}],
+        state_path=state_path,
+        webhook_url=webhook_url,
+        mention=mention,
+        is_test=is_test,
     )
+    return result.get(str(item_id), [])
 
-    if is_test:
-        if not webhook_url:
-            print("DISCORD_WEBHOOK_URL が未設定のため送信をスキップします。", file=sys.stderr)
-        else:
-            payload = build_discord_payload(
-                item,
-                restocked=[],
-                mention=mention,
-                is_test=True,
-                all_snapshot=snapshot,
-            )
-            send_discord_webhook(webhook_url, payload)
-            print(f"[{now_jst_str()}] Discord にテスト通知を送信しました。")
-        return []
 
-    restocked: list[dict[str, Any]] = []
-    for var_id, info in snapshot.items():
-        was_in_stock = bool(prev_variations.get(var_id, {}).get("in_stock", False))
-        if info["in_stock"] and not was_in_stock:
-            restocked.append(info)
-
-    if restocked:
-        names = ", ".join(v["name"] for v in restocked)
-        print(f"[{now_jst_str()}] 在庫復活を検知: {names}")
-        if webhook_url:
-            payload = build_discord_payload(item, restocked, mention=mention)
-            send_discord_webhook(webhook_url, payload)
-            print(f"[{now_jst_str()}] Discord へ通知を送信しました。")
-        else:
-            print(
-                f"[{now_jst_str()}] 警告: DISCORD_WEBHOOK_URL が未設定のため通知できませんでした。",
-                file=sys.stderr,
-            )
-
-    new_state = {
-        "item_id": item_id,
-        "updated_at": now_jst_str(),
-        "variations": {
-            var_id: {
-                "name": info["name"],
-                "in_stock": info["in_stock"],
-            }
-            for var_id, info in snapshot.items()
-        },
-    }
-    save_state(state_path, new_state)
-    return restocked
+def resolve_watch_items(item_id: str | None, targets: str | None) -> list[dict[str, Any]]:
+    """引数・環境変数から監視対象リストを決定する."""
+    if item_id:
+        return [{"item_id": item_id, "filters": parse_target_filters(targets)}]
+    # デフォルトリストを使用（TARGET_VARIATIONS が指定された場合は moNa2 側に適用）
+    items = [dict(entry) for entry in DEFAULT_WATCH_ITEMS]
+    extra_filters = parse_target_filters(targets)
+    if extra_filters and items:
+        items[0]["filters"] = extra_filters
+    return items
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="BOOTH 商品在庫監視 & Discord 通知ツール")
     parser.add_argument(
         "--item-id",
-        default=os.getenv("BOOTH_ITEM_ID", DEFAULT_ITEM_ID),
-        help=f"監視する BOOTH 商品 ID (デフォルト: {DEFAULT_ITEM_ID})",
+        default=os.getenv("BOOTH_ITEM_ID", ""),
+        help="単一商品のみ監視する場合の BOOTH 商品 ID（未指定でデフォルト全商品を監視）",
     )
     parser.add_argument(
         "--targets",
         default=os.getenv("TARGET_VARIATIONS", ""),
-        help="監視対象バリエーション（カンマ区切り、空で全バリエーション）",
+        help="監視対象バリエーション（カンマ区切り、空でデフォルト設定）",
     )
     parser.add_argument(
         "--state-file",
@@ -299,13 +385,12 @@ def main() -> int:
 
     webhook_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     mention = os.getenv("DISCORD_MENTION", "").strip()
-    filters = parse_target_filters(args.targets)
+    watch_items = resolve_watch_items(args.item_id.strip() or None, args.targets)
     state_path = Path(args.state_file)
 
     if args.test or args.duration == 0:
-        check_once(
-            item_id=args.item_id,
-            filters=filters,
+        check_items(
+            watch_items=watch_items,
             state_path=state_path,
             webhook_url=webhook_url,
             mention=mention,
@@ -315,17 +400,17 @@ def main() -> int:
 
     start_monotonic = time.monotonic()
     interval = max(10, args.interval)
+    item_ids_str = ", ".join(str(x["item_id"]) for x in watch_items)
     print(
         f"[{now_jst_str()}] 監視ループ開始 "
-        f"(item={args.item_id}, interval={interval}s, duration={args.duration}s)"
+        f"(items=[{item_ids_str}], interval={interval}s, duration={args.duration}s)"
     )
 
     try:
         while True:
             try:
-                check_once(
-                    item_id=args.item_id,
-                    filters=filters,
+                check_items(
+                    watch_items=watch_items,
                     state_path=state_path,
                     webhook_url=webhook_url,
                     mention=mention,
